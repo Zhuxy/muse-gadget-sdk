@@ -1,0 +1,235 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# A change fetch_sdk.sh makes to Beken's SDK (bk_avdk_smp at the pin in sdk_pins.sh), for upstream: the CP's station
+# config had no way to join an SAE-only (WPA3-Personal only) network as one. bk_wifi_sta_set_config() dropped the
+# config's security, wlan_sta_set() offered WPA2-PSK beside SAE for every password, and the supplicant's per-BSS
+# rewrites (config_none.c, wpa_config_set_wpa() and the others) fitted the network to whatever a BSS of its name
+# offered, down to WPA2-PSK, WEP or open, with protected management frames optional. So an access point in radio
+# range that took the network's name with WPA2-PSK only got a WPA2 handshake from the station, enough for an offline
+# guess at the password.
+#
+# With this, a station config whose security is WIFI_SECURITY_WPA3_SAE sets the network to SAE alone with management
+# frame protection required (wifi_v2.c's wifi_sta_set_network(), after each wlan_sta_set() of a station config), and
+# the per-BSS rewrites leave such a network as set: a BSS without SAE and protection isn't selected, and none fails it
+# on WPA2's passphrase rules (SAE takes passwords under 8 characters). If any of those settings doesn't take, nothing
+# connects: bk_wifi_sta_start() stops the station again and returns the error, bk_wifi_sta_set_config() returns it
+# with no reconnect and tells the supplicant to stop connecting, and bk_wifi_sta_connect() refuses until a station
+# config sets them all. Any other security keeps what the SDK did (WPA2-PSK and SAE together for a transition-mode
+# network). The patched files are Beken's wifi_v2.c and its wpa_supplicant's config_none.c (Apache-2.0 and BSD,
+# under their own headers); the context lines below are from them.
+
+diff --git a/cp/components/bk_wifi/src/wifi_v2.c b/cp/components/bk_wifi/src/wifi_v2.c
+index 6f96bd12..249efa27 100755
+--- a/cp/components/bk_wifi/src/wifi_v2.c
++++ b/cp/components/bk_wifi/src/wifi_v2.c
+@@ -992,6 +992,52 @@ int wlan_sta_set(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *psk)
+ 	return BK_OK;
+ }
+ 
++/* The station config's security: WIFI_SECURITY_WPA3_SAE asks for an SAE-only network. */
++static wifi_security_t s_sta_security;
++/* An SAE-only network whose settings didn't all take: no connect until a station config sets them. */
++static bool s_sta_sae_unset;
++
++/*
++ * After wlan_sta_set(): an SAE-only network gets SAE alone with management frame protection required, so the
++ * station never offers WPA2-PSK for it (wpa_config_set_wpa() and the others in config_none.c leave such a network
++ * as set, whatever a BSS of its name offers); any other gets protection back to the network's default.
++ */
++static int wlan_sta_set_sae_only(bool sae_only)
++{
++	wlan_sta_config_t config;
++
++	os_memset(&config, 0, sizeof(config));
++	if (sae_only) {
++		config.field = WLAN_STA_FIELD_KEY_MGMT;
++		config.u.key_mgmt = WPA_KEY_MGMT_SAE;
++		BK_RETURN_ON_ERR(wpa_ctrl_request(WPA_CTRL_CMD_STA_SET, &config));
++	}
++	config.field = WLAN_STA_FIELD_MFP;
++	config.u.ieee80211w = sae_only ? MGMT_FRAME_PROTECTION_REQUIRED : MGMT_FRAME_PROTECTION_OPTIONAL;
++	return wpa_ctrl_request(WPA_CTRL_CMD_STA_SET, &config);
++}
++
++/*
++ * A station config's network: wlan_sta_set(), then wlan_sta_set_sae_only(). For an SAE-only network any failure is
++ * returned and holds off every connect until a config sets them all (s_sta_sae_unset): one left half set would offer
++ * WPA2-PSK, or the per-BSS rewrites would widen it. For any other network the results are ignored, as before.
++ */
++static int wifi_sta_set_network(const char *ssid, const char *password, wifi_security_t security)
++{
++	bool sae_only = security == WIFI_SECURITY_WPA3_SAE;
++	int ret = wlan_sta_set((uint8_t *)ssid, os_strlen(ssid), (uint8_t *)password);
++
++	if (!sae_only) {
++		wlan_sta_set_sae_only(false);
++		s_sta_sae_unset = false;
++		return BK_OK;
++	}
++	if (ret == BK_OK)
++		ret = wlan_sta_set_sae_only(true);
++	s_sta_sae_unset = ret != BK_OK;
++	return ret;
++}
++
+ /**
+  * @brief Set station specified field configuration
+  * @param[in] config Pointer to the configuration
+@@ -2468,7 +2514,12 @@ bk_err_t bk_wifi_sta_start(void)
+ // #endif
+ 
+ 	/* set network parameters: ssid, passphase */
+-	wlan_sta_set((uint8_t *)sta_config.ssid, os_strlen(sta_config.ssid), (uint8_t *)sta_config.password);
++	if (wifi_sta_set_network(sta_config.ssid, sta_config.password, s_sta_security) != BK_OK) {
++		/* an SAE-only network not fully set: the station stops again, not started, nothing connects */
++		WIFI_LOGE("sta start fail, the SAE-only network's settings didn't take\n");
++		_wifi_sta_exit();
++		return BK_FAIL;
++	}
+ 
+ 	/*
+ 	 * let wpa_psk_cal thread to caculate psk.
+@@ -2742,6 +2793,7 @@ static int wifi_sta_set_global_config(const wifi_sta_config_t *config)
+ 
+ 	g_sta_param_ptr->key_len = os_strlen(config->password);
+ 	os_strlcpy((char *)(g_sta_param_ptr->key), config->password, sizeof(g_sta_param_ptr->key));
++	s_sta_security = config->security;
+ 
+ #ifdef CONFIG_CONNECT_THROUGH_PSK_OR_SAE_PASSWORD
+ 	g_sta_param_ptr->psk_len = config->psk_len;
+@@ -2865,6 +2917,7 @@ static int wifi_sta_set_bssid_wpa_config(const wifi_sta_config_t *config)
+ 
+ static int wifi_sta_set_wpa_config(const wifi_sta_config_t *config)
+ {
++	int ret;
+ #if  CONFIG_WPA2_ENTERPRISE
+ 	wlan_sta_config_t wpa_config = {0};
+ #endif
+@@ -2883,7 +2936,9 @@ static int wifi_sta_set_wpa_config(const wifi_sta_config_t *config)
+ 	wpa_psk_request(g_sta_param_ptr->ssid.array, g_sta_param_ptr->ssid.length,
+ 						(char *)g_sta_param_ptr->key, NULL, 0);
+ 
+-	wlan_sta_set((uint8_t *)config->ssid, os_strlen(config->ssid), (uint8_t *)config->password);
++	ret = wifi_sta_set_network(config->ssid, config->password, config->security);
++	if (ret != BK_OK)
++		return ret;
+ 
+ #if CONFIG_STA_VSIE
+ 	if (bk_feature_sta_vsie_enable()) {
+@@ -3001,11 +3056,17 @@ bk_err_t bk_wifi_sta_set_config(const wifi_sta_config_t *config)
+ 
+ 	wifi_sta_set_global_config(config);
+ 	if (wifi_sta_is_started())
+-		wifi_sta_set_wpa_config(config);
++		ret = wifi_sta_set_wpa_config(config);
+ 
+ 	wifi_set_state_bit(WIFI_STA_CONFIGURED_BIT);
+ 	WIFI_LOGV("sta configured(%x)\n", s_wifi_state_bits);
+ 
++	if (ret != BK_OK) {
++		/* an SAE-only network not fully set: no reconnect, and the supplicant stops connecting */
++		WIFI_LOGE("sta config fail, the SAE-only network's settings didn't take\n");
++		wlan_sta_disconnect();
++		return ret;
++	}
+ 	if (need_reconnect)
+ 		bk_wifi_sta_connect();
+ 
+@@ -3199,6 +3260,11 @@ bk_err_t bk_wifi_sta_connect(void)
+ 		return BK_ERR_WIFI_STA_NOT_STARTED;
+ 	}
+ 
++	if (s_sta_sae_unset) {
++		WIFI_LOGE("sta connect fail, the SAE-only network's settings didn't take\n");
++		return BK_FAIL;
++	}
++
+ #if CONFIG_STA_AUTO_RECONNECT
+ 	/*
+ 	 * let supplicant know we will reconnect after disconnect, so supplicant will not post
+diff --git a/cp/components/wpa_supplicant-2.10/wpa_supplicant/config_none.c b/cp/components/wpa_supplicant-2.10/wpa_supplicant/config_none.c
+index b3117015..8fdff3d2 100755
+--- a/cp/components/wpa_supplicant-2.10/wpa_supplicant/config_none.c
++++ b/cp/components/wpa_supplicant-2.10/wpa_supplicant/config_none.c
+@@ -32,6 +32,16 @@
+ #endif
+ 
+ #if !CONFIG_QUICK_TRACK
++/*
++ * A network set to SAE alone with management frame protection required (wifi_v2.c's wlan_sta_set_sae_only(), for a
++ * station config of WIFI_SECURITY_WPA3_SAE) keeps them whatever a BSS of its name offers: the functions below never
++ * widen it to WPA2-PSK, WEP or open, nor fail it on a WPA2 passphrase check.
++ */
++static bool wpa_config_sae_only(const struct wpa_ssid *ssid)
++{
++	return ssid->key_mgmt == WPA_KEY_MGMT_SAE && ssid->ieee80211w == MGMT_FRAME_PROTECTION_REQUIRED;
++}
++
+ /**
+  * wpa_config_set_akm update ssid's key_mgmt based on bss's IEs. If CONFIG_WPA2_PREFER_TO_SAE
+  * is enabled, wpa2(prefer to use non-mfp) will be used instead of wpa3-sae if bss is
+@@ -134,6 +144,8 @@ static int set_wep_key(struct wpa_ssid *ssid)
+ 
+ int wpa_config_set_none(struct wpa_ssid *ssid)
+ {
++	if (wpa_config_sae_only(ssid))
++		return 0;
+ 	ssid->key_mgmt = WPA_KEY_MGMT_NONE;
+ 	ssid->mem_only_psk = 0;
+ 	ssid->auth_alg = 0;
+@@ -153,6 +165,8 @@ int wpa_config_set_wep(struct wpa_ssid *ssid)
+ {
+ 	int ret;
+ 
++	if (wpa_config_sae_only(ssid))
++		return 0;
+ 	ret = set_wep_key(ssid);
+ 	if (!ret) {
+ 		g_sta_param_ptr->cipher_suite = BK_SECURITY_TYPE_WEP;
+@@ -184,22 +198,32 @@ int wpa_config_set_wep(struct wpa_ssid *ssid)
+ int wpa_config_set_wpa(struct wpa_bss *bss, struct wpa_ssid *ssid, struct wpa_ie_data *ie)
+ {
+ 	int ret = 0;
++	bool sae_only = wpa_config_sae_only(ssid);
+ 
+ 	if (0 == (ssid->group_cipher & ie->group_cipher))
+ 		ssid->group_cipher = ie->group_cipher;
+ 	if (0 == (ssid->pairwise_cipher & ie->pairwise_cipher))
+ 		ssid->pairwise_cipher = ie->pairwise_cipher;
+-	if (0 == (ssid->key_mgmt & ie->key_mgmt))
++	if (!sae_only && 0 == (ssid->key_mgmt & ie->key_mgmt))
+ 		ssid->key_mgmt = ie->key_mgmt;
+ 	if (0 == (ssid->proto & ie->proto))
+ 		ssid->proto = ie->proto;
+ 	ssid->auth_alg = 0;	// let supplicant choose automatically.
+ #ifdef CONFIG_IEEE80211W
+-	ssid->ieee80211w = MGMT_FRAME_PROTECTION_OPTIONAL;
++	if (!sae_only)
++		ssid->ieee80211w = MGMT_FRAME_PROTECTION_OPTIONAL;
+ #endif
+ 	ssid->proto = DEFAULT_PROTO;
+ 	ssid->group_cipher = DEFAULT_GROUP;
+ 
++	if (sae_only) {
++		/* SAE takes the passphrase as it is: no PSK, so none of set_wpa_psk()'s WPA2 checks, whose failure would post
++		 * a wrong password for a BSS this network never selects; the security is taken only from a BSS with SAE */
++		if (ie->key_mgmt & WPA_KEY_MGMT_SAE)
++			g_sta_param_ptr->cipher_suite = get_security_type_from_ie(bss->ies, bss->ie_len, bss->caps);
++		return 0;
++	}
++
+ 	wpa_config_set_akm(ssid, ie);
+ 
+ #ifdef IEEE8021X_EAPOL
