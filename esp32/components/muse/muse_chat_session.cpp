@@ -83,6 +83,7 @@ extern "C" {
 #include "muse_wifi.h"
 }
 #include "muse_chat_priv.h"
+#include "ian_tts.h"
 #include "muse_options.h"
 #include "sdkconfig.h"
 #if CONFIG_MUSE_REALTIME_VOICE
@@ -185,6 +186,7 @@ enum cmd_type_t : uint8_t {
 #if CONFIG_MUSE_PHOTO_NOTES
     CMD_PHOTO,
 #endif
+    CMD_PERSONA,   /* ian: persona switched; follow it to its side chat */
 };
 
 struct cmd_t {
@@ -219,6 +221,9 @@ struct conn_t {
     uint8_t *ws, *rx, *tf, *sr, *svc, *env;   /* PSRAM scratch */
     int64_t next_id;
     int64_t sub_id;
+    /* ian: the chat the live subscription belongs to ("" = main chat);
+     * compared against the persona's configured side chat on switch. */
+    char sub_session[MUSE_CHAT_SESSION_MAX + 1];
     int64_t last_rx_us, last_ping_us, last_use_us;
 };
 
@@ -331,6 +336,7 @@ struct turn_t {
     /* TTS */
     int tts_msg;             /* message being fetched (or shown, speaker off), or -1 */
     bool silent;             /* speaker off: tts_msg is paced by silence, not fetched */
+    bool ian_tts;            /* tts_msg is spoken by Ian's TTS backend (ian_tts.c) */
     uint8_t *mp3;            /* MP3_BUF */
     size_t mp3_len;
     bool mp3_ended;
@@ -1124,9 +1130,24 @@ static bool resolve_vm(char *err, size_t err_cap)
 static bool open_subscription(void)
 {
     s_last_seq = s_last_row_seq = 0;
-    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", "{}",
-                                true);
-    return s_conn.sub_id != 0;
+    /* ian: subscribe to the current persona's side chat when one is
+     * configured; "{}" (the main chat) otherwise, as upstream. The
+     * effective ID is remembered so a persona switch can tell whether
+     * the live subscription already follows it. */
+    const char *session = muse_chat_persona_session_id();
+    char body[24 + MUSE_CHAT_SESSION_MAX];
+    if (session[0]) {
+        snprintf(body, sizeof(body), "{\"session_id\":\"%s\"}", session);
+    }
+    strlcpy(s_conn.sub_session, session, sizeof(s_conn.sub_session));
+    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson",
+                                session[0] ? body : "{}", true);
+    if (!s_conn.sub_id) {
+        s_conn.sub_session[0] = '\0';
+        return false;
+    }
+    ESP_LOGI(TAG, "subscribed to %s", session[0] ? "the persona's side chat" : "the main chat");
+    return true;
 }
 
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
@@ -1367,6 +1388,7 @@ static void turn_finish(void)
                             "Check the Muse app before answering again.");
         s_option_sending = false;
     }
+    ian_tts_cancel(s_turn.gen);
     turn_reset_streams();
     s_turn.phase = P_IDLE;
     s_turn.dict_id = s_turn.chat_id = 0;
@@ -1716,6 +1738,13 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
     /* The gadget's node at the top level, never chat_context (muse_chat_priv.h). */
     const char *node = muse_chat_node_id();
     cJSON_AddStringToObject(body, "node_id", node ? node : "");
+    /* ian: route to the persona's side chat when configured (dictation
+     * transcripts, typed turns and option replies all pass through
+     * here); absent session_id is the main chat. */
+    const char *session = muse_chat_persona_session_id();
+    if (session[0]) {
+        cJSON_AddStringToObject(body, "session_id", session);
+    }
     if (!provided) {
         cJSON_AddStringToObject(body, "message", text);
         cJSON_AddStringToObject(body, "output_modality", modality);
@@ -2434,10 +2463,14 @@ static void on_event(cJSON *line)
         last = v > last ? v : last;
     }
     cJSON *payload = cJSON_GetObjectItem(line, "payload");
-    if (!strcmp(event, "agent.status") && !cJSON_IsTrue(cJSON_GetObjectItem(payload, "is_thread"))) {
-        /* The main chat's status, whoever asked: the face shows it while idle.
-         * Older servers send only "status", where a finished run is idle too
-         * (as agent_status() reads it). */
+    if (!strcmp(event, "agent.status") &&
+        (s_conn.sub_session[0] || !cJSON_IsTrue(cJSON_GetObjectItem(payload, "is_thread")))) {
+        /* The subscribed chat's status, whoever asked: the face shows it
+         * while idle. Upstream that is the main chat (is_thread false);
+         * ian's per-persona side chats report is_thread true, and their
+         * status is the one the face should follow while subscribed.
+         * Older servers send only "status", where a finished run is idle
+         * too (as agent_status() reads it). */
         const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_code"));
         if (!code) {
             code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "status"));
@@ -2650,6 +2683,18 @@ static void start_tts(void)
         m.tts = TTS_ACTIVE;
         s_turn.tts_msg = i;
         s_turn.silent = true;
+        s_turn.ian_tts = false;
+        /* Ian's TTS: speak the reply through his backend when the speaker
+         * is on. Any failure falls back to the silent pacing below (see
+         * decode()); speaker off keeps the original behaviour exactly. */
+        if (!s_turn.text && s_turn.texts && muse_settings_speaker_on() &&
+            muse_settings_volume() > 0 &&
+            ian_tts_start(s_turn.texts + i * TEXT_MAX, s_turn.gen)) {
+            s_turn.silent = false;
+            s_turn.ian_tts = true;
+            m.pcm_frames = (uint32_t)(shown * MIC_RATE / SPEECH_CHARS_PER_S);
+            ESP_LOGI(TAG, "speaking message %s via Ian TTS", m.id);
+        }
 #if CONFIG_MUSE_BOARD_WXM_WG1200
         s_turn.pace_us = now_us();
 #endif
@@ -2741,6 +2786,48 @@ static void decode(void)
     }
     if (s_turn.silent) {
         pace_silently();
+        return;
+    }
+    if (s_turn.ian_tts) {
+        /* Drain Ian's TTS ring into the reply buffer; pcm_out accounting
+         * here is what paces the captions, exactly as the MP3 path does. */
+        static int16_t ian_pcm[512];
+        while (xStreamBufferSpacesAvailable(s_out) >= sizeof(ian_pcm)) {
+            size_t n = ian_tts_read(ian_pcm, 512);
+            if (!n) {
+                break;
+            }
+            if (s_turn.gen == s_gen.load()) {
+                mark(M_AUDIO);
+                xStreamBufferSend(s_out, ian_pcm, n * sizeof(int16_t), 0);
+            }
+            s_turn.pcm_out += n;
+        }
+        msg_t &m = s_turn.msgs[s_turn.tts_msg];
+        uint32_t produced = ian_tts_frames_produced();
+        if (produced > m.pcm_frames) {
+            m.pcm_frames = produced;
+        }
+        ian_tts_state_t st = ian_tts_state(s_turn.gen);
+        if (st != IAN_TTS_RUNNING && ian_tts_buffered() == 0) {
+            s_turn.ian_tts = false;
+            if (st != IAN_TTS_DONE && produced == 0) {
+                /* Nothing was spoken: fall back to silent caption pacing. */
+                ESP_LOGW(TAG, "Ian TTS failed; showing message %s silently", m.id);
+                s_turn.silent = true;
+                m.pcm_start = s_turn.pcm_out;
+                size_t shown = s_turn.texts
+                                   ? CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX)
+                                   : m.len;
+                m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+                pace_silently();
+                return;
+            }
+            m.pcm_end = s_turn.pcm_out;
+            m.pcm_frames = s_turn.pcm_out - m.pcm_start;
+            m.tts = TTS_FINISHED;
+            s_turn.tts_msg = -1;
+        }
         return;
     }
     /*
@@ -3180,6 +3267,43 @@ static bool call_busy(void)
 #endif
 }
 
+/*
+ * ian: keep the reply subscription on the current persona's chat.
+ * Called on CMD_PERSONA (posted by ian_persona_set) and polled once per
+ * hatch_task loop, so a dropped command or a switch made while
+ * disconnected still lands before the next reply can arrive on the
+ * wrong chat. A turn in flight belongs to the old chat: it is failed
+ * rather than letting its reply play under the new persona, and held
+ * late replies from the old chat are forgotten. Reopening resets the
+ * seq trackers (open_subscription), so the new chat's numbering starts
+ * clean; frames still in flight on the old stream find no stream slot
+ * and are dropped. While disconnected this is a no-op: the next
+ * connect subscribes to the then-current persona.
+ */
+static void subscription_follow_persona(void)
+{
+    if (!s_connected) {
+        return;
+    }
+    const char *want = muse_chat_persona_session_id();
+    if (!strcmp(s_conn.sub_session, want)) {
+        return;
+    }
+    ESP_LOGI(TAG, "persona switched: moving the reply subscription to %s",
+             want[0] ? "its side chat" : "the main chat");
+    if (s_turn.phase != P_IDLE) {
+        turn_fail("PERSONA SWITCHED");
+    }
+    pending_clear();
+    muse_options_clear();   /* widgets belong to the old chat's reply */
+    muse_state_set_presence(MUSE_PRESENCE_UNKNOWN, nullptr);
+    send_reset(s_conn.sub_id);
+    s_conn.sub_id = 0;
+    if (!open_subscription()) {
+        drop_connection("persona resubscribe failed");
+    }
+}
+
 static void handle(const cmd_t &cmd)
 {
     switch (cmd.type) {
@@ -3242,6 +3366,9 @@ static void handle(const cmd_t &cmd)
         }
         break;
     case CMD_WAKE:   /* only ends hatch_task's resting wait */
+        break;
+    case CMD_PERSONA:   /* ian: follow the persona to its side chat */
+        subscription_follow_persona();
         break;
 #if CONFIG_MUSE_PHOTO_NOTES
     case CMD_PHOTO:
@@ -3360,6 +3487,11 @@ static void hatch_task(void *arg)
                 handle(cmd);
             }
         }
+        /* ian: a persona switch whose CMD_PERSONA was dropped (queue
+         * full) or made while disconnected still moves the
+         * subscription before any reply is read. No-op when it already
+         * follows the persona, which is nearly always. */
+        subscription_follow_persona();
 #if CONFIG_MUSE_REALTIME_VOICE
         if (!muse_voice_call_poll()) {
             drop_connection("call send failed");
@@ -3522,6 +3654,14 @@ extern "C" void muse_hatch_chat_connect(void)
 extern "C" void muse_hatch_chat_forget(void)
 {
     post(CMD_FORGET, 0);
+}
+
+extern "C" void muse_hatch_persona_changed(void)
+{
+    /* ian: ian_persona_set() calls this from the settings UI or the
+     * serial console; the session task does the resubscribe. The loop
+     * also polls, so a dropped post only delays the switch. */
+    post(CMD_PERSONA, 0);
 }
 
 extern "C" bool muse_hatch_ready(void)

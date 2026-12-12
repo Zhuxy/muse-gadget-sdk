@@ -12,6 +12,7 @@
 #include "sdkconfig.h"
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "avatar_sync.h"
+#include "ian_persona.h"   /* ian: dual persona console commands below */
 #include "muse_avatar.h"
 #if CONFIG_MUSE_PIXEL_AVATAR
 #include "muse_pixel_avatar.h"
@@ -54,6 +55,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>   /* ian: cache save diagnostics */
 
 #define IDENTITY_MAX 8192
 static atomic_bool s_probe_busy;
@@ -63,6 +65,7 @@ static atomic_uint s_content_epoch = 1;
 static atomic_uint s_metadata_epoch;
 static atomic_bool s_worker_busy, s_ready, s_binding_blocked;
 static _Atomic(const char *) s_status = "Built-in";
+static _Atomic(const char *) s_format_status = "Tap to format";   /* ian: Settings > Avatar > Format cache */
 static atomic_size_t s_last_peak;
 static atomic_int s_last_ms;
 static atomic_uint s_identity_reads, s_file_reads, s_bytes_received, s_cache_writes, s_cache_loads;
@@ -203,6 +206,7 @@ static bool s_reload;
 #define JOB_REFRESH 1u
 #define JOB_CLEAR 2u
 #define JOB_BINDING 4u
+#define JOB_FORMAT 8u   /* ian: format the files partition (avatar cache) */
 #if CONFIG_MUSE_AVATAR_WHITE_MATTE
 #define AVATAR_PEAK (4 * 1024 * 1024)
 #else
@@ -283,6 +287,9 @@ static void probe_task(void *arg) {
     vTaskDeleteWithCaps(NULL);
 }
 
+bool muse_avatar_files_format(void);   /* ian: avatar_files.c */
+void muse_avatar_format_cache(void);   /* ian: shared by >avatar.format and Settings UI */
+
 bool avatar_sync_console(const char *line) {
 #if CONFIG_MUSE_PIXEL_AVATAR
     if(muse_pixel_avatar_console(line))return true;
@@ -317,7 +324,30 @@ bool avatar_sync_console(const char *line) {
         muse_avatar_select(!strcmp(line, "avatar.source=personal") ? MUSE_AVATAR_PERSONAL : MUSE_AVATAR_BUILTIN);
         return true;
     }
+    /* ian: persona switch, the console twin of Settings > Avatar > Persona.
+     * ian_persona_set also syncs the avatar source (danbai -> builtin pixel
+     * face, daneel -> personal HD image) and persists both choices. */
+    if (!strcmp(line, "persona")) {
+        printf("@persona {\"persona\":\"%s\"}\n", ian_persona_name(ian_persona_get()));
+        return true;
+    }
+    if (!strcmp(line, "persona=danbai") || !strcmp(line, "persona=daneel")) {
+        muse_state_set_asleep(false); muse_state_poke();
+        ian_persona_set(!strcmp(line, "persona=danbai") ? IAN_PERSONA_DANBAI
+                                                        : IAN_PERSONA_DANEEL);
+        printf("@persona {\"persona\":\"%s\"}\n", ian_persona_name(ian_persona_get()));
+        return true;
+    }
     if (!strcmp(line, "avatar.refresh")) { muse_avatar_refresh(); return true; }
+    /* ian: one-time files format for boards with foreign data in the files
+     * partition (avatar cache never saves, saved=0 every boot). Queued on
+     * the avatar worker; Settings > Avatar > Format cache is the same job
+     * for when the serial console is not reachable. */
+    if (!strcmp(line, "avatar.format")) {
+        muse_avatar_format_cache();
+        printf("@avatar.format ok queued\n");
+        return true;
+    }
     if (!strcmp(line, "avatar.clear")) { muse_avatar_clear(); return true; }
     if (strcmp(line, "avatar.identity")) return false;
     bool expected = false;
@@ -388,19 +418,23 @@ static image_t *new_image(uint16_t *pixels, int w, int h, uint32_t content_epoch
 #if CONFIG_MUSE_AVATAR_WHITE_MATTE
 /* Matte an image not published yet: its A8 mask, then the decontaminated copy it shows. The flood fill's
  * queue goes before that copy is made, so the most it holds beside the raw still is the mask and the
- * queue (7 bytes a pixel), not all three. No room: false, and it stays unmatted (matte_pending). */
+ * queue, not all three. Ian: the queue holds packed 24-bit indices (3 bytes a pixel, 4 with the mask);
+ * the upstream uint32 queue (7 with the mask) no longer fits within the 1 MB PSRAM reserve on the
+ * s3-216 and the matte stayed pending with the white background showing. No room: false, and it
+ * stays unmatted (matte_pending) for the worker to retry. */
 static bool matte_image(image_t *image) {
     const uint16_t *raw = image->raw_pixels;
     int w = image->view.data.width, h = image->view.data.height;
     image->matte_pending = false;
-    if (!muse_avatar_white_candidate(raw, w, h)) return true;
+    if (!muse_avatar_white_candidate(raw, w, h)) { ESP_LOGW("link.avatar", "matte: not a white candidate %dx%d", w, h); return true; } /* ian */
     size_t count = (size_t)w * h;
-    muse_avatar_matte_stats_t stats;
+    muse_avatar_matte_stats_t stats = {0}; /* ian: was uninitialized when the queue alloc failed */
     uint8_t *alpha = muse_webp_malloc(count);
-    uint32_t *queue = alpha ? muse_webp_malloc(count * sizeof(*queue)) : NULL;
+    uint8_t *queue = alpha ? muse_webp_malloc(count * 3) : NULL; /* ian: packed 24-bit indices */
     bool masked = queue && muse_avatar_white_mask(raw, w, h, alpha, queue, count, &stats);
     muse_webp_free(queue);
     uint16_t *display = masked && stats.applied ? muse_webp_malloc(count * 2) : NULL;
+    ESP_LOGI("link.avatar", "matte: masked=%d applied=%d removed=%u softened=%u", masked, stats.applied, stats.removed, stats.softened); /* ian */
     if (!masked || (stats.applied && !display)) { muse_webp_free(alpha); image->matte_pending = true; return false; }
     if (!stats.applied) { muse_webp_free(alpha); return true; }
     memcpy(display, raw, count * 2); muse_avatar_matte_decontaminate(display, alpha, count);
@@ -418,7 +452,7 @@ static bool busy(void) {
 #endif
     return muse_voice_in_call() || mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_SPEAKING ||
            mode == MUSE_MODE_THINKING || image_fetch_busy() ||
-           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 48 * 1024 ||
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 12 * 1024 /* ian: s3-216 idles at ~22K internal, 48K gate never opens */ ||
            !noise_tx_has_dma_headroom(NULL) || !noise_tx_has_contiguous_dma_headroom();
 }
 static bool cancelled(unsigned generation) {
@@ -597,7 +631,10 @@ static bool cache_load(void) {
     atomic_fetch_add(&s_cache_loads, 1);
     atomic_store(&s_status, "Using saved avatar"); return true;
 }
-static bool cache_proceed(void *ctx) { return !cancelled(*(unsigned *)ctx) && !busy(); }
+/* ian: a cache write already under way only stops for cancellation.
+ * busy() (RAM/DMA pressure, thinking, ...) used to abort it mid-write,
+ * so on this board the avatar cache could never finish saving. */
+static bool cache_proceed(void *ctx) { return !cancelled(*(unsigned *)ctx); }
 static void cached_identity(const avatar_identity_t *identity) {
     atomic_store(&s_cached_path_id, avatar_cache_crc(identity->path, strlen(identity->path)));
     atomic_store(&s_cached_revision_id, avatar_cache_crc(identity->revision, strlen(identity->revision)));
@@ -609,7 +646,10 @@ static bool cache_opens(const char *path) {
     return f != NULL;
 }
 static bool cache_write(image_t *image, const avatar_identity_t *identity, unsigned generation) {
-    if (cancelled(generation) || busy() || !muse_avatar_files_mount()) return false;
+    /* ian: no busy() gate here either (see cache_proceed); every failure
+     * path logs its reason instead of silently returning saved=0. */
+    if (cancelled(generation)) { ESP_LOGW("link.avatar", "cache save skipped: cancelled"); return false; }
+    if (!muse_avatar_files_mount()) { ESP_LOGW("link.avatar", "cache save failed: files not mounted"); return false; }
     avatar_cache_header_t h;
     int other = s_cache_slot;   /* the slot not written */
     bool drop = false;          /* other goes once this one is whole */
@@ -619,23 +659,29 @@ static bool cache_write(image_t *image, const avatar_identity_t *identity, unsig
          * there, else one that opens (so it's junk: one that didn't open may only have been unreadable just
          * then), else not now; once this one is whole the other goes, so it never outranks it. */
         other = cache_loadable(&h, NULL, &s_cache_newest);
-        if (other == -2) return false;
+        if (other == -2) { ESP_LOGW("link.avatar", "cache save failed: slot check unavailable"); return false; }
         /* The loaded slot's own sequence stays 0 here: the next one comes from s_cache_newest, and nothing
          * checkpoints a slot before this picture is saved. */
         if (other >= 0) s_cache_slot = other;
         else if (!cache_there(CACHE_A) || (cache_there(CACHE_B) && cache_opens(CACHE_A))) other = 1, drop = true;
         else if (!cache_there(CACHE_B) || cache_opens(CACHE_B)) other = 0, drop = true;
-        else return false;
+        else { ESP_LOGW("link.avatar", "cache save failed: no writable slot"); return false; }
     }
-    mkdir("/files/.muse-avatar-v1", 0700);
+    if (mkdir("/files/.muse-avatar-v1", 0700) && errno != EEXIST)
+        ESP_LOGW("link.avatar", "cache dir mkdir failed: errno=%d", errno);
     avatar_cache_header_init(&h, s_cache_newest + 1, image->view.data.width,
                              image->view.data.height, s_binding, identity, image->raw_pixels);
     int slot = other == 0 ? 1 : 0;
     bool ok = avatar_cache_write_while(slot ? CACHE_B : CACHE_A, &h, image->raw_pixels, cache_proceed, &generation);
+    if (!ok) ESP_LOGW("link.avatar", "cache save failed: write to %s failed (errno=%d)",
+                      slot ? CACHE_B : CACHE_A, errno);
     if (ok && !cancelled(generation)) {
         remove(CACHE_META);   /* a checkpoint of an earlier slot never applies to this one */
         const char *gone = other ? CACHE_B : CACHE_A;
-        if (drop && remove(gone) && cache_there(gone)) return false;   /* it could still outrank this one: later */
+        if (drop && remove(gone) && cache_there(gone)) {   /* it could still outrank this one: later */
+            ESP_LOGW("link.avatar", "cache save failed: old slot %s would not go", gone);
+            return false;
+        }
         s_cache_sequence = s_cache_newest = h.sequence; s_cache_slot = slot;
         cached_identity(identity); atomic_fetch_add(&s_cache_writes, 1); return true;
     }
@@ -653,7 +699,7 @@ static bool cache_save(image_t *image, const avatar_identity_t *identity, unsign
 }
 /* The image shown, not saved yet: saved now under identity, if its retry is due. */
 static bool cache_retry(const avatar_identity_t *identity, unsigned generation) {
-    if (!s_image_saved && s_image && esp_timer_get_time() >= s_save_retry_at && !busy() && !cancelled(generation) &&
+    if (!s_image_saved && s_image && esp_timer_get_time() >= s_save_retry_at && !cancelled(generation) &&   /* ian: no busy() gate, see cache_proceed */
         cache_save(s_image, identity, generation)) {
         s_image_saved = true;
         ESP_LOGI("link.avatar", "saved on a later refresh");
@@ -907,6 +953,17 @@ static void worker_task(void *arg) {
             atomic_store(&s_binding_blocked, !have);
         }
         if (jobs & JOB_CLEAR) { publish(NULL); cache_clear(); memset(&s_identity, 0, sizeof(s_identity)); loaded = true; next = 0; }
+        if (jobs & JOB_FORMAT) {   /* ian: Settings/console cache format, on the worker so it never races a sync */
+            atomic_store(&s_format_status, "Formatting...");
+            bool ok = muse_avatar_files_format();
+            if (ok) {
+                s_cache_slot = -1; s_cache_sequence = s_cache_newest = 0;
+                s_image_saved = false; s_save_retry_wait = 0; s_save_retry_at = 0;
+                loaded = false; next = 0; next_cache = 0; cache_wait = 1;
+            }
+            atomic_store(&s_format_status, ok ? "Formatted" : "Format failed");
+            ESP_LOGW("link.avatar", "files format %s", ok ? "ok" : "failed");
+        }
         if (source == MUSE_AVATAR_BUILTIN) { publish(NULL); memset(&s_identity, 0, sizeof(s_identity)); atomic_store(&s_status, "Built-in"); break; }
         if (s_have_binding && !loaded && !busy() && esp_timer_get_time()>=next_cache) {
             loaded=cache_load();
@@ -978,7 +1035,7 @@ void muse_avatar_start(void) {
 #if CONFIG_MUSE_PIXEL_AVATAR
     muse_pixel_avatar_start();
 #endif
-    if (muse_avatar_source() == MUSE_AVATAR_PERSONAL || (atomic_load(&s_jobs) & JOB_CLEAR)) worker_kick();
+    if (muse_avatar_source() == MUSE_AVATAR_PERSONAL || (atomic_load(&s_jobs) & (JOB_CLEAR | JOB_FORMAT))) worker_kick();   /* ian: JOB_FORMAT */
 }
 muse_avatar_source_t muse_avatar_source(void) { return atomic_load(&s_source); }
 void muse_avatar_select(muse_avatar_source_t source) {
@@ -994,6 +1051,15 @@ void muse_avatar_select(muse_avatar_source_t source) {
     atomic_fetch_or(&s_jobs, JOB_REFRESH); worker_kick();
 }
 void muse_avatar_refresh(void) { if (muse_avatar_source() == MUSE_AVATAR_PERSONAL) { atomic_fetch_or(&s_jobs, JOB_REFRESH); worker_kick(); } }
+/* ian: format the files partition from Settings > Avatar (or >avatar.format).
+ * Runs as a worker job, so it is safe to tap while a sync is in flight: it
+ * executes between syncs, then the next refresh re-downloads and saves. */
+void muse_avatar_format_cache(void) {
+    atomic_store(&s_format_status, "Formatting...");
+    atomic_fetch_or(&s_jobs, JOB_FORMAT);
+    worker_kick();
+}
+const char *muse_avatar_format_status(void) { return atomic_load(&s_format_status); }
 uint32_t muse_avatar_content_epoch(void) {
     uint32_t epoch = atomic_load(&s_content_epoch);
     return !atomic_load(&s_binding_blocked) && atomic_load(&s_metadata_epoch) == epoch ? epoch : 0;

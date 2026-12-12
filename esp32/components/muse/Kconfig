@@ -789,6 +789,59 @@ menu "Muse"
             them. Needs PSRAM. Without it, voice notes go over Home Link's own
             session to its paired VM and replies are shown as text.
 
+    config IAN_TTS
+        bool "Speak replies through Ian's TTS backend"
+        depends on MUSE_HATCH
+        default y
+        help
+            Each finished reply message is POSTed to IAN_TTS_URL (direct
+            connection, bypassing the per-network proxy) and the streamed
+            PCM16/24kHz reply is played through the speaker, captions
+            following the audio. Speaker off keeps silent caption pacing,
+            and any fetch failure falls back to it. Needs IAN_TTS_TOKEN;
+            without one the integration is inert.
+
+    config IAN_TTS_URL
+        string "Ian TTS backend URL"
+        depends on IAN_TTS
+        default "https://lab.ianonai.work/tts"
+
+    config IAN_TTS_TOKEN
+        string "Ian TTS bearer token"
+        depends on IAN_TTS
+        default ""
+        help
+            Set by the Makefile from ~/.config/muse-gadget/tts-token via
+            the gitignored devices/sdkconfig.ian.local. Never commit it.
+
+    config IAN_TTS_VOICE
+        string "Ian TTS voice"
+        depends on IAN_TTS
+        default "Dean"
+        help
+            A MiMo preset voice name (Dean, Mia, Chloe, Milo, ...).
+
+    config IAN_DANEEL_CHAT_ID
+        string "Ian: R.Daneel persona side-chat ID"
+        depends on MUSE_ENABLED
+        default ""
+        help
+            The side chat the R.Daneel persona talks in: chat turns and
+            the reply subscription carry it as session_id. Empty means
+            the main chat. Set by the Makefile from
+            ~/.config/muse-gadget/daneel-chat-id via the gitignored
+            devices/sdkconfig.ian.local. Never commit it.
+
+    config IAN_DANBAI_CHAT_ID
+        string "Ian: Danbai persona side-chat ID"
+        depends on MUSE_ENABLED
+        default ""
+        help
+            The side chat the Danbai (cat) persona talks in; same
+            mechanics as IAN_DANEEL_CHAT_ID. Empty means the main
+            chat. Set by the Makefile from
+            ~/.config/muse-gadget/danbai-chat-id. Never commit it.
+
     config MUSE_REPLY_NOTIFY
         bool "Flash the screen and ping when a reply arrives"
         depends on MUSE_HATCH && !MUSE_UI_FREEINK

@@ -15,7 +15,7 @@ static unsigned limits(uint16_t p,unsigned *chroma) {
     unsigned hi=r>g?r:g;if(b>hi)hi=b;
     *chroma=hi-lo;return lo;
 }
-static bool white(uint16_t p) {unsigned c;return limits(p,&c)>=240 && c<=16;}
+static bool white(uint16_t p) {unsigned c;return limits(p,&c)>=215 && c<=24; /* ian: cloud light still bg is off-white */}
 static bool dimensions(int w,int h) {return w>=1 && h>=1 && w<=MATTE_EDGE && h<=MATTE_EDGE;}
 bool muse_avatar_white_candidate(const uint16_t *p,int w,int h) {
     if(!p || !dimensions(w,h))return false;
@@ -30,10 +30,22 @@ bool muse_avatar_white_candidate(const uint16_t *p,int w,int h) {
         total++;matches+=white(p[(size_t)y*w]);
         if(w>1) {total++;matches+=white(p[(size_t)y*w+w-1]);}
     }
-    return matches*100u>=total*98u;
+    return matches*100u>=total*90u; /* ian: relaxed border gate */
 }
-static void enqueue(const uint16_t *p,uint8_t *a,uint32_t *queue,size_t *tail,size_t i) {
-    if(a[i]==255 && white(p[i])) {a[i]=0;queue[(*tail)++]=(uint32_t)i;}
+/* Ian: queue entries are packed 24-bit pixel indices (466*466 < 2^24), not
+ * uint32s. The 868 KB uint32 queue no longer fits beside the still within
+ * the avatar allocator's 1 MB PSRAM reserve on the s3-216; packing saves
+ * 217 KB and the matte stops staying pending with the white background up. */
+static void enqueue(const uint16_t *p,uint8_t *a,uint8_t *queue,size_t *tail,size_t i) {
+    if(a[i]==255 && white(p[i])) {
+        a[i]=0;
+        uint8_t *q=queue+(*tail)++*3;
+        q[0]=(uint8_t)i;q[1]=(uint8_t)(i>>8);q[2]=(uint8_t)(i>>16);
+    }
+}
+static size_t dequeue(const uint8_t *queue,size_t head) {
+    const uint8_t *q=queue+head*3;
+    return (size_t)q[0]|((size_t)q[1]<<8)|((size_t)q[2]<<16);
 }
 static unsigned neighbors(size_t i,int w,int h,size_t out[4]) {
     unsigned n=0;size_t x=i%(size_t)w,y=i/(size_t)w;
@@ -44,7 +56,7 @@ static unsigned neighbors(size_t i,int w,int h,size_t out[4]) {
     return n;
 }
 bool muse_avatar_white_mask(const uint16_t *p,int w,int h,uint8_t *a,
-                            uint32_t *queue,size_t capacity,muse_avatar_matte_stats_t *stats) {
+                            uint8_t *queue,size_t capacity,muse_avatar_matte_stats_t *stats) {
     if(stats)*stats=(muse_avatar_matte_stats_t){0};
     if(!p || !a || !queue || !dimensions(w,h))return false;
     size_t count=(size_t)w*h;
@@ -61,7 +73,7 @@ bool muse_avatar_white_mask(const uint16_t *p,int w,int h,uint8_t *a,
         if(w>1)enqueue(p,a,queue,&tail,(size_t)y*w+w-1);
     }
     while(head<tail) {
-        size_t adjacent[4],i=queue[head++];unsigned n=neighbors(i,w,h,adjacent);
+        size_t adjacent[4],i=dequeue(queue,head++);unsigned n=neighbors(i,w,h,adjacent);
         for(unsigned j=0;j<n;j++)enqueue(p,a,queue,&tail,adjacent[j]);
     }
     /* A blank white image is not a safely identified foreground. */

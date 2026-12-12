@@ -27,6 +27,10 @@ void muse_avatar_start(void);
 muse_avatar_source_t muse_avatar_source(void);
 void muse_avatar_select(muse_avatar_source_t source);
 void muse_avatar_refresh(void);
+/* ian: format the files partition (avatar cache) from Settings; queued on
+ * the avatar worker, result via muse_avatar_format_status(). */
+void muse_avatar_format_cache(void);
+const char *muse_avatar_format_status(void);
 void muse_avatar_clear(void);
 const char *muse_avatar_status(void);
 const muse_avatar_image_t *muse_avatar_acquire(void);

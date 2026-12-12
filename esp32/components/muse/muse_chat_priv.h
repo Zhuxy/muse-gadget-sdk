@@ -28,6 +28,9 @@
 #include <string.h>
 
 #include "muse_chat.h"
+#ifdef ESP_PLATFORM
+#include "ian_persona.h"   /* ian: dual persona marker in voice notes */
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +47,10 @@ void muse_hatch_report_vm(const char *vm_id);
 void muse_hatch_chat_connect(void);
 /* Drops the connection and the cached VM credentials (settings changed). */
 void muse_hatch_chat_forget(void);
+/* ian: the persona switched; move the reply subscription to the new
+ * persona's side chat (ian_persona_chat_id). Queued to the session
+ * task; the link path subscribes per turn and makes this a no-op. */
+void muse_hatch_persona_changed(void);
 
 /* Keep rejected IDs for the turn: later events may omit their parent.
  * On overflow, require a known parent for new messages. */
@@ -111,19 +118,87 @@ static inline size_t muse_chat_node_field(char *out, size_t cap, const char *nod
     return o;
 }
 
+/*
+ * ian: per-persona side chats. A POST /chat/stream or /chat/subscribe
+ * body carrying "session_id":"<uuid>" targets that side chat; without
+ * it the turn and the reply subscription belong to the main chat (the
+ * Linux SDK's send_chat/send_voice/subscribe_chat do the same). The ID
+ * comes from compile-time config (ian_persona_chat_id), set locally by
+ * the Makefile and never committed; empty or malformed means main chat.
+ */
+#define MUSE_CHAT_SESSION_MAX 64
+/* A chat UUID's own characters only, so nothing needs JSON escaping. */
+static inline bool muse_chat_session_id_valid(const char *id)
+{
+    if (!id || !id[0]) return false;
+    size_t k = 0;
+    for (const char *c = id; *c; c++, k++) {
+        if (k >= MUSE_CHAT_SESSION_MAX) return false;
+        if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f') || (*c >= 'A' && *c <= 'F') || *c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+/* The current persona's effective side-chat id, "" for the main chat.
+ * Allocation-free and flash-free (config strings + the persona cache),
+ * so the note-head builder and the session task can call it anywhere. */
+static inline const char *muse_chat_persona_session_id(void)
+{
+#if defined(ESP_PLATFORM) && defined(CONFIG_MUSE_ENABLED)
+    const char *id = ian_persona_chat_id();
+    return muse_chat_session_id_valid(id) ? id : "";
+#else
+    return "";
+#endif
+}
+/* "session_id":"<id>", for a JSON body built as text; 0 (nothing
+ * written) when id is empty/invalid, i.e. the main chat. */
+static inline size_t muse_chat_session_field(char *out, size_t cap, const char *id)
+{
+    if (!muse_chat_session_id_valid(id)) return 0;
+    static const char head[] = "\"session_id\":\"";
+    size_t id_len = strlen(id);
+    size_t total = (sizeof(head) - 1) + id_len + 2;   /* closing quote + comma */
+    if (cap < total + 1) return 0;
+    memcpy(out, head, sizeof(head) - 1);
+    memcpy(out + sizeof(head) - 1, id, id_len);
+    out[total - 2] = '"';
+    out[total - 1] = ',';
+    out[total] = '\0';
+    return total;
+}
+
 /* Identifies spoken turns (voice notes and dictation) as coming from a small
  * microcontroller voice device, so Muse answers in short plain sentences.
  * Typed turns leave it out. */
 #define MUSE_CHAT_SPOKEN_DEVICE "mcu-wearable"
 
 /* A voice note is a POST /chat/stream body: the head (muse_note_head:
- * {"node_id":..., then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. */
+ * {"node_id":..., "session_id":... when the persona has its own side
+ * chat, then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. */
 #define MUSE_NOTE_FIELDS \
     "\"message\":\"\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
     "\"items\":[{\"type\":\"file\"," \
     "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
+/* ian: dual persona -- the marker rides in `message`, the one free-text
+ * field a voice note carries, so the cloud Muse answers in character.
+ * Both personas are marked, and the marker says who to reply as, not just
+ * a tag: a bare [persona:danbai] was once overridden by a long Daneel
+ * stretch in the conversation context, and an unmarked Daneel turn after
+ * a Danbai stretch kept answering as the cat (both 2026-12-12). The two
+ * markers are the same length, so MUSE_NOTE_HEAD_MAX covers either. */
+#define MUSE_NOTE_FIELDS_DANBAI \
+    "\"message\":\"[persona:danbai] reply as Danbai, not R.Daneel. \",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "\"items\":[{\"type\":\"file\"," \
+    "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
+#define MUSE_NOTE_FIELDS_DANEEL \
+    "\"message\":\"[persona:daneel] reply as R.Daneel, not Danbai. \",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "\"items\":[{\"type\":\"file\"," \
+    "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
 #define MUSE_HATCH_NOTE_TAIL "\"}]}"
-#define MUSE_NOTE_HEAD_MAX (1 + 16 + MUSE_CHAT_NODE_MAX + sizeof(MUSE_NOTE_FIELDS))
+#define MUSE_NOTE_HEAD_MAX \
+    (1 + 16 + MUSE_CHAT_NODE_MAX + 16 + MUSE_CHAT_SESSION_MAX + sizeof(MUSE_NOTE_FIELDS_DANBAI))
 
 /* The note's head for node into out (cap >= MUSE_NOTE_HEAD_MAX); the
  * length, 0 if it doesn't fit. */
@@ -134,8 +209,21 @@ static inline size_t muse_note_head(char *out, size_t cap, const char *node)
     size_t n = muse_chat_node_field(out + 1, cap - 1, node);
     if (!n) return 0;
     n += 1;
-    memcpy(out + n, MUSE_NOTE_FIELDS, sizeof(MUSE_NOTE_FIELDS));
-    return n + sizeof(MUSE_NOTE_FIELDS) - 1;
+    /* ian: route the note to the persona's side chat, when configured. */
+    n += muse_chat_session_field(out + n, cap - n, muse_chat_persona_session_id());
+    const char *fields = MUSE_NOTE_FIELDS;
+    size_t fields_len = sizeof(MUSE_NOTE_FIELDS);
+#ifdef ESP_PLATFORM
+    if (ian_persona_is_danbai()) {
+        fields = MUSE_NOTE_FIELDS_DANBAI;
+        fields_len = sizeof(MUSE_NOTE_FIELDS_DANBAI);
+    } else {
+        fields = MUSE_NOTE_FIELDS_DANEEL;
+        fields_len = sizeof(MUSE_NOTE_FIELDS_DANEEL);
+    }
+#endif
+    memcpy(out + n, fields, fields_len);
+    return n + fields_len - 1;
 }
 #define MUSE_HATCH_WAV_HEADER 44
 

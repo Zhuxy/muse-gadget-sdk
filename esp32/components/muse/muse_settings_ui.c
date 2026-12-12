@@ -55,6 +55,7 @@
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
 #endif
+#include "ian_persona.h"   /* ian: dual persona (R.Daneel / Danbai) */
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_type.h"
@@ -242,6 +243,8 @@ static lv_obj_t *s_weather, *s_weatherxm;
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
 static lv_obj_t *s_avatar, *s_avatar_source, *s_avatar_status, *s_home_avatar, *s_avatar_refresh;
+static lv_obj_t *s_persona;   /* ian: Persona row value on the Avatar page */
+static lv_obj_t *s_avatar_format;   /* ian: Format cache row value */
 #endif
 static lv_obj_t *s_talk, *s_aboutp, *s_dev, *s_tests, *s_vib;
 static lv_obj_t *s_passp, *s_pass_lockp;                   /* Passcode and its Lock */
@@ -3354,25 +3357,34 @@ static void build_appearance(lv_obj_t *tile) {
 static const page_t APPEARANCE={&s_appearance,build_appearance,NULL};
 #endif
 #if CONFIG_MUSE_AVATAR_SYNC
+static void on_persona(lv_event_t *e) {   /* ian: tap toggles the persona */
+    (void)e;
+    ian_persona_set(ian_persona_is_danbai() ? IAN_PERSONA_DANEEL : IAN_PERSONA_DANBAI);
+}
 static void on_avatar_source(lv_event_t *e) {
     (void)e;
     muse_avatar_select(muse_avatar_source() == MUSE_AVATAR_PERSONAL ? MUSE_AVATAR_BUILTIN : MUSE_AVATAR_PERSONAL);
 }
 static void on_avatar_refresh(lv_event_t *e) { (void)e; muse_avatar_refresh(); }
+static void on_avatar_format(lv_event_t *e) { (void)e; muse_avatar_format_cache(); }   /* ian */
 static void on_avatar_clear(lv_event_t *e) { (void)e; muse_avatar_clear(); }
 static void tick_avatar(void) {
+    set_text(s_persona, ian_persona_is_danbai() ? "Danbai" : "R.Daneel");   /* ian */
     set_text(s_avatar_source, muse_avatar_source() == MUSE_AVATAR_PERSONAL ? "My Muse" : "Built-in");
     set_text(s_avatar_status, muse_avatar_status());
+    set_text(s_avatar_format, muse_avatar_format_status());   /* ian */
     if (muse_avatar_source() == MUSE_AVATAR_PERSONAL) lv_obj_remove_state(s_avatar_refresh, LV_STATE_DISABLED);
     else lv_obj_add_state(s_avatar_refresh, LV_STATE_DISABLED);
 }
 static void build_avatar_page(lv_obj_t *tile) {
     lv_obj_t *list;
     s_avatar = page(tile, "AVATAR", true, &list);
+    row(list, NULL, "Persona", &s_persona, on_persona, NULL);   /* ian */
     row(list, NULL, "Source", &s_avatar_source, on_avatar_source, NULL);
     s_avatar_status = info_row(list, "Status");
     s_avatar_refresh = row(list, LV_SYMBOL_REFRESH, "Refresh now", NULL, on_avatar_refresh, NULL);
     row(list, LV_SYMBOL_TRASH, "Clear saved avatar", NULL, on_avatar_clear, NULL);
+    row(list, LV_SYMBOL_TRASH, "Format cache", &s_avatar_format, on_avatar_format, NULL);   /* ian */
     tick_avatar();
 }
 static const page_t AVATAR = { &s_avatar, build_avatar_page, NULL };

@@ -182,7 +182,7 @@ typedef struct {
 } line_reader_t;
 
 static void feed(line_reader_t *r, char c) {
-    if (c == '\r') return;
+    if (c == '\r') c = '\n'; /* ian: idf.py monitor sends CR on Enter */
     if (c != '\n') {
         if (r->len < sizeof(r->buf) - 1) {
             r->buf[r->len++] = c;

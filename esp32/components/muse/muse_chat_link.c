@@ -115,6 +115,10 @@ static struct {
     char *chunk;
     char note_id[80], parent_id[80], seen[2][80];
     unsigned seen_count;
+    /* ian: the persona's side chat snapshotted at turn_begin ("" =
+     * main), so a persona switch mid-recording cannot subscribe to a
+     * different chat than the note was posted to. */
+    char session[MUSE_CHAT_SESSION_MAX + 1];
     int64_t t_end, t_reply, t_show;
     bool heard, replied;
     bool after_note;
@@ -844,6 +848,9 @@ void muse_hatch_turn_begin(void)
         fail("OUT OF MEMORY");
         return;
     }
+    /* ian: snapshot the persona's chat; the note head routes by the
+     * same persona, and turn_end subscribes to this snapshot. */
+    strlcpy(s_turn.session, muse_chat_persona_session_id(), sizeof(s_turn.session));
     char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
     size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
     if (!head_len || !request(RX_NOTE, "POST", "/chat/stream", true, false)
@@ -881,8 +888,16 @@ void muse_hatch_turn_end(void)
     }
     /* Subscribe only after recording: keep inbound reply traffic out of the
      * real-time audio upload. Queue it before the note's final body chunk. */
+    /* ian: subscribe to the chat the note went to (the persona's side
+     * chat when configured, "{}" = main chat otherwise). */
+    char sub_body[24 + MUSE_CHAT_SESSION_MAX];
+    if (s_turn.session[0]) {
+        snprintf(sub_body, sizeof(sub_body), "{\"session_id\":\"%s\"}", s_turn.session);
+    } else {
+        strlcpy(sub_body, "{}", sizeof(sub_body));
+    }
     if (!request(RX_SUB, "POST", "/chat/subscribe", true, false)
-        || !muse_link_req_send(s_stream[RX_SUB], "{}", 2, true, SEND_WAIT_MS)) {
+        || !muse_link_req_send(s_stream[RX_SUB], sub_body, strlen(sub_body), true, SEND_WAIT_MS)) {
         fail("CAN'T SUBSCRIBE TO MUSE");
         return;
     }
@@ -907,6 +922,13 @@ void muse_hatch_turn_cancel(void)
 bool muse_hatch_incoming(void)
 {
     return false;   /* replies come on the turn's own session */
+}
+
+void muse_hatch_persona_changed(void)
+{
+    /* ian: no long-lived subscription to move on this path; each turn
+     * snapshots the persona's chat at turn_begin and subscribes to it
+     * at turn_end, so the next turn simply follows the new persona. */
 }
 
 muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)

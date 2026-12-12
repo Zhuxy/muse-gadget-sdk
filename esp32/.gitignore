@@ -28,6 +28,9 @@ dependencies.lock
 
 # Your own avatar (tools/muse/AVATAR_RECIPE.md): built when present, never committed.
 components/muse/avatar/
+
+# Ian's generated TTS token fragment (Makefile gen-local): never committed.
+devices/sdkconfig.ian.local
 # tools/muse/make_gifs.py's default output directory.
 /gifs/
 
